@@ -6,6 +6,7 @@
     "declaration": true,
     "module": "commonjs",
     "target": "ES2022",
+
     "allowJs": true,
     "esModuleInterop": true,
     "experimentalDecorators": false,
@@ -15,12 +16,19 @@
       "es2022",
       "dom"
     ],
-
+    "skipLibCheck": true,
+    "types": [
+      "node"
+    ]
   },
   "include": [
-    "src/**/*"
+    "src/**/*",
+    "index.ts",
+    "vite.config.ts"
   ],
   "exclude": [
-    "./test"
+    "./test",
+    "dist",
+    "node_modules"
   ]
 }
