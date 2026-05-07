@@ -1,7 +1,7 @@
 import {Debouncer, LoggingMixin, sleep, waitForDomContentLoaded, waitForLoad} from "@trunkjs/browser-utils";
-import {micxCdnImgElement, MicxCdnImgElement} from "../../lib/mediastore/MicxCdnImgElement";
 import {MicxImageUrlDecoderV2} from "../../lib/mediastore/MicxImageUrlDecoderV2";
 import {ImageSizeAdjustParser} from "../../lib/mediastore/ImageSizeAdjustParser";
+import {MicxCdnImgElement} from "../../lib/mediastore/MicxCdnImgElement";
 
 
 const debounceResize = new Debouncer(500, 1000);
@@ -16,19 +16,32 @@ export class MicxCdnImageLoader extends LoggingMixin(HTMLElement) {
 
   private _imageDefaultSizeAdjustment = 1;
 
+  private _windowWidth = window.innerWidth;
+
   private onResize = async ()=> {
     await debounceResize.wait();
+    if (this._windowWidth === window.innerWidth) {
+      return;
+    }
+    this._windowWidth = window.innerWidth;
     this.log("Resize event detected, reprocessing images");
     this.querySelectorAll("img").forEach((img) => {
-      micxCdnImgElement(img, this.getLogger())?.reload()
+      let src = img.getAttribute("data-src") || img.src || "";
+      if ( ! MicxImageUrlDecoderV2.isCdnImage(src)) {
+        this.debug("Image is not a CDN image, skipping:", img);
+        return; // Not a CDN image
+      }
+      (new MicxCdnImgElement(img, this._imageDefaultSizeAdjustment, this.getLogger()));
     });
   }
 
 
   async connectedCallback() {
-    this.log("MicxCdnImageLoader connected to DOM");
+    this.debug("MicxCdnImageLoader connected to DOM");
+    await waitForDomContentLoaded();
+    this.updateDefaultSizeAdjustment();
+
     // Start observing when connected
-    //await waitForLoad();
     this.startObserving();
 
     window.addEventListener("resize", this.onResize);
@@ -104,21 +117,30 @@ export class MicxCdnImageLoader extends LoggingMixin(HTMLElement) {
   }
 
 
+  private updateDefaultSizeAdjustment(): void {
+    let attrSizeAdjust = this.getAttribute("default-size-adjust");
+    if (! attrSizeAdjust) {
+      this._imageDefaultSizeAdjustment = 1; // default
+      return;
+    }
+
+    try {
+      this._imageDefaultSizeAdjustment = (new ImageSizeAdjustParser(attrSizeAdjust)).getSizeAdjustment();
+    } catch (e) {
+      this.error("Failed to parse default-size-adjust=", attrSizeAdjust , e);
+      this._imageDefaultSizeAdjustment = 1; // Fallback to default size adjustment
+    }
+
+  }
+
+
   attributeChangedCallback(name : string, oldValue: any, newVal: any): void {
     // This method is called when properties change,
     // but we don't need to handle any properties for now.
     // If needed, we can implement logic here to handle specific property changes.
-    this.log("Properties changed:", name);
+    this.debug("Properties changed:", name);
     if (name === "default-size-adjust") {
-      const sizeParser = new ImageSizeAdjustParser();
-      try {
-        this._imageDefaultSizeAdjustment = (new ImageSizeAdjustParser(newVal)).getSizeAdjustment();
-
-      } catch (e) {
-        this.error("Failed to parse default-size-adjust=", newVal , e);
-        this._imageDefaultSizeAdjustment = 1; // Fallback to default size adjustment
-      }
-      this.log("Default size adjustment updated to:", this._imageDefaultSizeAdjustment);
+      this.updateDefaultSizeAdjustment();
     }
   }
 
@@ -127,10 +149,10 @@ export class MicxCdnImageLoader extends LoggingMixin(HTMLElement) {
    * Called whenever an <img> element is discovered within this component.
    * Not implemented yet.
    */
-  private onImageAdded(image: HTMLImageElement): void {
-    this.log("onImageAdded image:", image);
-    if ( ! MicxImageUrlDecoderV2.isCdnImage(image.src || image.getAttribute("data-src"))) {
-      this.log("Image is not a CDN image, skipping:", image);
+   private onImageAdded(image: HTMLImageElement) {
+    this.debug("onImageAdded image:", image);
+    if ( ! MicxImageUrlDecoderV2.isCdnImage(image.src || image.getAttribute("data-src")) || "") {
+      this.debug("Image is not a CDN image, skipping:", image);
       return; // Not a CDN image
     }
 
@@ -148,6 +170,7 @@ export class MicxCdnImageLoader extends LoggingMixin(HTMLElement) {
       image.setAttribute("data-src", image.src); // Store original src in data-src
     }
 
+    this.debug("new CDN image:", image, "with default size adjustment:", this._imageDefaultSizeAdjustment);
     new MicxCdnImgElement(image, this._imageDefaultSizeAdjustment, this.getLogger());
   }
 }

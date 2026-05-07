@@ -11,18 +11,6 @@ const loadDirect = 2;
 
 const cdnWeakMap = new WeakMap<HTMLImageElement, MicxCdnImgElement>();
 
-export function micxCdnImgElement(image: HTMLImageElement, logger: Logger): MicxCdnImgElement | null {
-  if (cdnWeakMap.has(image)) {
-    return cdnWeakMap.get(image) ?? null;
-  }
-
-  if (image.src.indexOf("/v2/") === -1)
-    return null; // Not a CDN image
-
-  let e = new MicxCdnImgElement(image, parseInt(image.getAttribute("micx_cdn_idx")), logger);
-  cdnWeakMap.set(image, e);
-  return e;
-}
 
 
 export class MicxCdnImgElement {
@@ -38,7 +26,8 @@ export class MicxCdnImgElement {
 
   public constructor(public readonly image: HTMLImageElement, sizeAdjustment: number,  private logger: Logger) {
 
-    let uri = image.src;
+    let uri = image.getAttribute("data-src") || image.getAttribute("src");
+    logger.debug("Constructor image with URI: " + uri, image);
     this.origUri = uri;
     uri.replace(/^(.*?\/)(v2\/.*)$/, (p0, base, path) => {
       this.base = base;
@@ -99,11 +88,12 @@ export class MicxCdnImgElement {
       return; // Image removed from DOM
     }
 
-
+    let w = null;
+    let windowWidth =  window.innerWidth || document.documentElement.clientWidth;
     // detect actual dimensions of image element (Fallback innerWidth for Safari Garbage)
-    let w = this.image.getBoundingClientRect().width;
+    let wbcr = w = this.image.getBoundingClientRect().width;
     if (w === 0 || w === null)
-      w = window.innerWidth || document.documentElement.clientWidth;
+      w = windowWidth;
 
     // Apply size adjustment
     w = Math.round(w * this.sizeAdjustment);
@@ -121,7 +111,7 @@ export class MicxCdnImgElement {
       bestWidth = wnI;
     }
 
-    this.logger.log("MicxCdnImgElement: Best fitting width for " + dimensions.filename + " is " + bestWidth + "px (innerWidth=" + innerWidth + " px, sizeAdjustment=" + this.sizeAdjustment + ")");
+    this.logger.debug("MicxCdnImgElement: Best fitting width for " + dimensions.filename + " is " + bestWidth + "px (clientBoundingRect = " + wbcr + " windowWidth=" + windowWidth + " px, sizeAdjustment=" + this.sizeAdjustment + ")");
 
 
     let e2 = new MicxImageUrlEncoderV2(dimensions.id, dimensions.filename);
