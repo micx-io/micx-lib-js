@@ -3,9 +3,17 @@ on:
   push:
   release:
     types: [created]
+
+permissions:
+  contents: read
+  id-token: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v3
 
@@ -19,6 +27,5 @@ jobs:
       - run: npm install
       - run: npm ci
       - run: npm run build
-      - run: npm publish ./dist --access public --tag latest
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - run: npm publish ./dist --access public --tag latest --provenance
+
