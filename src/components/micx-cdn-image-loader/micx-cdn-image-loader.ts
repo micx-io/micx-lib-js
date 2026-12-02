@@ -1,10 +1,8 @@
-import {Debouncer, LoggingMixin, sleep, waitForDomContentLoaded, waitForLoad} from "@trunkjs/browser-utils";
+import {Debouncer, LoggingMixin, waitForDomContentLoaded} from "@trunkjs/browser-utils";
 import {MicxImageUrlDecoderV2} from "../../lib/mediastore/MicxImageUrlDecoderV2";
 import {ImageSizeAdjustParser} from "../../lib/mediastore/ImageSizeAdjustParser";
 import {MicxCdnImgElement} from "../../lib/mediastore/MicxCdnImgElement";
 
-
-const debounceResize = new Debouncer(500, 1000);
 
 export class MicxCdnImageLoader extends LoggingMixin(HTMLElement) {
   static get observedAttributes() {
@@ -12,33 +10,30 @@ export class MicxCdnImageLoader extends LoggingMixin(HTMLElement) {
   }
 
   private _observer?: MutationObserver;
-  private _seen = new WeakSet<HTMLImageElement>();
+  private _sources = new WeakMap<HTMLImageElement, string>();
+  private readonly _debounceResize = new Debouncer(500, 1000);
 
   private _imageDefaultSizeAdjustment = 1;
 
   private _windowWidth = window.innerWidth;
 
   private onResize = async ()=> {
-    await debounceResize.wait();
-    if (this._windowWidth === window.innerWidth) {
+    await this._debounceResize.wait();
+    if (!this.isConnected || this._windowWidth === window.innerWidth) {
       return;
     }
     this._windowWidth = window.innerWidth;
+    this.updateDefaultSizeAdjustment();
     this.log("Resize event detected, reprocessing images");
-    this.querySelectorAll("img").forEach((img) => {
-      let src = img.getAttribute("data-src") || img.src || "";
-      if ( ! MicxImageUrlDecoderV2.isCdnImage(src)) {
-        this.debug("Image is not a CDN image, skipping:", img);
-        return; // Not a CDN image
-      }
-      (new MicxCdnImgElement(img, this._imageDefaultSizeAdjustment, this.getLogger()));
-    });
+    this.querySelectorAll("img").forEach(img => this.processImage(img, true));
   }
 
 
   async connectedCallback() {
     this.debug("MicxCdnImageLoader connected to DOM");
     await waitForDomContentLoaded();
+    if (!this.isConnected) return;
+    this._windowWidth = window.innerWidth;
     this.updateDefaultSizeAdjustment();
 
     // Start observing when connected
@@ -53,67 +48,59 @@ export class MicxCdnImageLoader extends LoggingMixin(HTMLElement) {
   }
 
   /**
-   * Starts the MutationObserver and processes already existing images.
-   * Optimized for performance: single observer, only childList + subtree,
-   * and batched microtask processing.
+   * Observe added images and source changes in the light DOM.
+   * Batch each mutation delivery and ignore the loader's own source writes.
    */
   public startObserving(): void {
-    if (this._observer) return; // already started
+    if (this._observer) return;
 
-    // Initial scan: process already present <img> in subtree
-    this.querySelectorAll("img").forEach((img) => this._enqueue(img));
+    this._observer = new MutationObserver(records => {
+      const added = new Set<HTMLImageElement>();
+      const changed = new Map<HTMLImageElement, boolean>();
 
-    this._observer = new MutationObserver((records) => {
-      for (const rec of records) {
-        if (rec.type !== "childList" || rec.addedNodes.length === 0) continue;
-        //this.log("MutationObserver detected added node:", rec);
-        for (let i = 0; i < rec.addedNodes.length; i++) {
-          const node = rec.addedNodes[i];
-          if (node.nodeType !== Node.ELEMENT_NODE) continue;
-
-          const el = node as Element;
-
-          const images = Array.from(el.getElementsByTagName("img"));
-          if (images.length > 0) {
-            images.forEach((img) => this._enqueue(img));
+      for (const record of records) {
+        if (record.type === "attributes") {
+          if (record.target instanceof HTMLImageElement) {
+            // Explicitly reassigning data-src requests a fresh size calculation.
+            const refresh = record.attributeName === "data-src" &&
+              record.oldValue === record.target.getAttribute("data-src");
+            changed.set(record.target, refresh || changed.get(record.target) === true);
           }
+          continue;
+        }
 
-
-
-          // Fast path: direct IMG
-          if (el.tagName === "IMG") {
-            this._enqueue(el as HTMLImageElement);
+        for (const node of record.addedNodes) {
+          if (!(node instanceof Element)) continue;
+          if (node instanceof HTMLImageElement) {
+            added.add(node);
+          } else {
+            node.querySelectorAll("img").forEach(img => added.add(img));
           }
         }
+      }
+
+      for (const img of added) {
+        if (this.contains(img)) this.processImage(img, true);
+      }
+      for (const [img, refresh] of changed) {
+        if (!added.has(img) && this.contains(img)) this.processImage(img, refresh);
       }
     });
 
     this._observer.observe(this, {
       childList: true,
       subtree: true,
+      attributes: true,
+      attributeOldValue: true,
+      attributeFilter: ["data-src", "src"],
     });
+
+    this.querySelectorAll("img").forEach(img => this.processImage(img, true));
   }
 
-  /**
-   * Stops the MutationObserver and clears pending state.
-   */
   public stopObserving(): void {
-    if (this._observer) {
-      this._observer.disconnect();
-      this._observer = undefined;
-    }
-    // Do not clear _seen -> prevents re-processing on re-connect with same nodes
-  }
-
-  /**
-   * Enqueue an <img> for batched processing.
-   */
-  private _enqueue(img: HTMLImageElement): void {
-    if (this._seen.has(img)) {
-      return;
-    }
-    this._seen.add(img);
-    queueMicrotask(()=>this.onImageAdded(img));
+    this._observer?.disconnect();
+    this._observer = undefined;
   }
 
 
@@ -135,9 +122,6 @@ export class MicxCdnImageLoader extends LoggingMixin(HTMLElement) {
 
 
   attributeChangedCallback(name : string, oldValue: any, newVal: any): void {
-    // This method is called when properties change,
-    // but we don't need to handle any properties for now.
-    // If needed, we can implement logic here to handle specific property changes.
     this.debug("Properties changed:", name);
     if (name === "default-size-adjust") {
       this.updateDefaultSizeAdjustment();
@@ -145,33 +129,36 @@ export class MicxCdnImageLoader extends LoggingMixin(HTMLElement) {
   }
 
 
-  /**
-   * Called whenever an <img> element is discovered within this component.
-   * Not implemented yet.
-   */
-   private onImageAdded(image: HTMLImageElement) {
-    this.debug("onImageAdded image:", image);
-    if ( ! MicxImageUrlDecoderV2.isCdnImage(image.src || image.getAttribute("data-src")) || "") {
-      this.debug("Image is not a CDN image, skipping:", image);
-      return; // Not a CDN image
-    }
+  private processImage(image: HTMLImageElement, force = false): void {
+    const source = image.getAttribute("data-src") || image.src || "";
+    const previous = this._sources.get(image);
 
-    if ( ! image.hasAttribute("loading")) {
-      image.setAttribute("loading", "lazy");
+    if (!MicxImageUrlDecoderV2.isCdnImage(source)) {
+      this._sources.delete(image);
+      MicxCdnImgElement.cancel(image);
+      return;
     }
-    if ( ! image.hasAttribute("src")) {
-      if (!image.hasAttribute("data-src")) {
-        this.warn("Image without src or data-src found, skipping:", image);
-        return; // Skip images without src or data-src
+    if (!force && previous === source) return;
+
+    try {
+      const originalUrl = new URL(source, image.baseURI).href;
+      if (!image.hasAttribute("loading")) {
+        image.setAttribute("loading", "lazy");
       }
-      image.src = image.getAttribute("data-src");
-    }
-    if ( ! image.hasAttribute("data-src")) {
-      image.setAttribute("data-src", image.src); // Store original src in data-src
-    }
+      if (image.getAttribute("data-src") !== source) {
+        image.setAttribute("data-src", source);
+      }
+      if (previous !== source) {
+        MicxCdnImgElement.cancel(image);
+        if (image.src !== originalUrl) image.src = originalUrl;
+      }
 
-    this.debug("new CDN image:", image, "with default size adjustment:", this._imageDefaultSizeAdjustment);
-    new MicxCdnImgElement(image, this._imageDefaultSizeAdjustment, this.getLogger());
+      this._sources.set(image, source);
+      new MicxCdnImgElement(image, this._imageDefaultSizeAdjustment, this.getLogger());
+    } catch (error) {
+      MicxCdnImgElement.cancel(image);
+      this.error("Failed to process CDN image:", source, image, error);
+    }
   }
 }
 
