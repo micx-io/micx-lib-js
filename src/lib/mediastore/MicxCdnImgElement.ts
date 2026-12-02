@@ -1,39 +1,36 @@
 import {MicxImageUrlDecoderV2, MicxImageUrlDecoderV2Result} from "./MicxImageUrlDecoderV2";
 import {MicxImageUrlEncoderV2} from "./MicxImageUrlEncoderV2";
-import {dom_ready, sleep, } from "../helper/functions";
-import {waitForDomContentLoaded, Logger, waitForLoad} from "@trunkjs/browser-utils";
+import {sleep} from "../helper/functions";
+import {Logger} from "@trunkjs/browser-utils";
 import {ImageSizeAdjustParser} from "./ImageSizeAdjustParser";
-
-
-const loadDirect = 2;
-
-
 
 const cdnWeakMap = new WeakMap<HTMLImageElement, MicxCdnImgElement>();
 
-
-
 export class MicxCdnImgElement {
+  private readonly base: string;
+  private readonly suffix: string;
+  private readonly source: string;
+  private readonly origUri: string;
+  private readonly dimensions: MicxImageUrlDecoderV2Result;
+  private readonly widths: number[];
+  private loadListeners?: AbortController;
+  private sizeAdjustment: number;
 
-  private base: string;
-  private path: string;
+  public constructor(public readonly image: HTMLImageElement, sizeAdjustment: number,
+                     private logger: Logger) {
+    this.source = image.getAttribute("data-src") || image.src;
+    this.origUri = new URL(this.source, image.baseURI).href;
+    const match = this.origUri.match(/^(.*?\/)(v2\/[^?#]+)([?#].*)?$/);
+    if (!match) throw new Error("Invalid CDN image URL: " + this.origUri);
 
-  private origUri: string;
+    this.base = match[1];
+    this.suffix = match[3] || "";
+    this.dimensions = MicxImageUrlDecoderV2.decode(match[2]);
+    this.widths = this.dimensions.widths.map(Number)
+      .filter(width => Number.isFinite(width) && width > 0)
+      .sort((a, b) => a - b);
+    if (!this.widths.length) throw new Error("No valid CDN image widths: " + this.origUri);
 
-
-  private sizeAdjustment: number = 1;
-  private debug: boolean = false;
-
-  public constructor(public readonly image: HTMLImageElement, sizeAdjustment: number,  private logger: Logger) {
-
-    let uri = image.getAttribute("data-src") || image.getAttribute("src");
-    logger.debug("Constructor image with URI: " + uri, image);
-    this.origUri = uri;
-    uri.replace(/^(.*?\/)(v2\/.*)$/, (p0, base, path) => {
-      this.base = base;
-      this.path = path;
-      return "";
-    });
     const sizeAdjustAttr = image.getAttribute("data-size-adjust");
     if (sizeAdjustAttr) {
       try {
@@ -44,123 +41,101 @@ export class MicxCdnImgElement {
     }
     this.sizeAdjustment = sizeAdjustment;
 
-    let dimensions = MicxImageUrlDecoderV2.decode(this.path);
+    cdnWeakMap.get(image)?.dispose();
+    cdnWeakMap.set(image, this);
+    this.setOptimalImageDimensions(this.dimensions);
 
-    this.setOptimalImageDimensions(dimensions);
+    if (this.dimensions.extensions.includes("svg")) return;
 
-
-    // wait for image to be fully loaded
-
-
-
-
-    if (uri.endsWith(".svg")) {
-      return; // SVG images come in the right size
+    if (image.getAttribute("loading") === "eager") {
+      void this.loadHiRes();
+    } else {
+      void image.decode().catch(() => {}).then(() => this.loadHiRes());
     }
+  }
 
-    if (this.image.getAttribute("loading") === "eager") {
-      // Load eager images directly (LCP)
-      this.loadHiRes(dimensions);
+  public static cancel(image: HTMLImageElement): void {
+    const current = cdnWeakMap.get(image);
+    if (!current) return;
+    current.dispose();
+    cdnWeakMap.delete(image);
+    image.style.backgroundImage = "none";
+    image.classList.remove("micx-image-loader", "loaded");
+  }
+
+  private dispose(): void {
+    this.loadListeners?.abort();
+  }
+
+  private isCurrent(): boolean {
+    return this.image.isConnected &&
+      cdnWeakMap.get(this.image) === this &&
+      (this.image.getAttribute("data-src") || this.image.src) === this.source;
+  }
+
+  public reload(): void {
+    void this.loadHiRes();
+  }
+
+  private bestWidth(required: number): number {
+    return this.widths.find(width => width >= required) ?? this.widths[this.widths.length - 1];
+  }
+
+  private async loadHiRes(): Promise<void> {
+    await sleep(40); // Allow layout to settle.
+    if (!this.isCurrent() || this.dimensions.extensions.includes("svg")) return;
+
+    const windowWidth = window.innerWidth || document.documentElement.clientWidth;
+    const renderedWidth = this.image.getBoundingClientRect().width || windowWidth;
+    const bestWidth = this.bestWidth(Math.round(renderedWidth * this.sizeAdjustment));
+
+    this.logger.debug("MicxCdnImgElement: Best fitting width for " + this.dimensions.filename +
+      " is " + bestWidth + "px (renderedWidth=" + renderedWidth +
+      ", sizeAdjustment=" + this.sizeAdjustment + ")");
+
+    const encoder = new MicxImageUrlEncoderV2(this.dimensions.id, this.dimensions.filename);
+    encoder.setReatio(this.dimensions.aspectRatio);
+    encoder.addWidth(bestWidth);
+    encoder.setExtensions(this.dimensions.extensions);
+    const url = this.base + encoder.toString() + this.suffix;
+
+    this.loadListeners?.abort();
+    if (this.image.src === url && this.image.complete && this.image.naturalWidth > 0) {
+      this.image.style.backgroundImage = "none";
+      this.image.classList.add("loaded");
       return;
     }
 
-    let listener = async () => {
-      await this.image.decode().catch(() => {}); // safe even if already loaded
-      this.loadHiRes(dimensions);
-    };
-
-
-    listener();
-
-  }
-
-  public reload() {
-    let dimensions = MicxImageUrlDecoderV2.decode(this.path);
-    this.loadHiRes(dimensions)
-  }
-
-  private async loadHiRes(dimensions: MicxImageUrlDecoderV2Result) {
-    await waitForLoad();
-    await waitForLoad(this.image);
-    await sleep(40); // Settle image size
-
-    if ( ! this.image.isConnected) {
-      return; // Image removed from DOM
-    }
-
-    let w = null;
-    let windowWidth =  window.innerWidth || document.documentElement.clientWidth;
-    // detect actual dimensions of image element (Fallback innerWidth for Safari Garbage)
-    let wbcr = w = this.image.getBoundingClientRect().width;
-    if (w === 0 || w === null)
-      w = windowWidth;
-
-    // Apply size adjustment
-    w = Math.round(w * this.sizeAdjustment);
-
-
-
-    // Get best fitting width from dimensions
-    let bestWidth = parseInt(dimensions.widths[0]);
-    for (let wn of dimensions.widths) {
-      let wnI = parseInt(wn);
-
-      if (wnI < w) {
-        break;
-      }
-      bestWidth = wnI;
-    }
-
-    this.logger.debug("MicxCdnImgElement: Best fitting width for " + dimensions.filename + " is " + bestWidth + "px (clientBoundingRect = " + wbcr + " windowWidth=" + windowWidth + " px, sizeAdjustment=" + this.sizeAdjustment + ")");
-
-
-    let e2 = new MicxImageUrlEncoderV2(dimensions.id, dimensions.filename);
-    e2.setReatio(dimensions.aspectRatio);
-    e2.addWidth(bestWidth);
-    e2.setExtensions(dimensions.extensions);
-    let url = this.base + "/" + e2.toString();
-
-
-    this.image.style.backgroundSize = "cover";
-    this.image.style.backgroundImage = "url(" + this.origUri + ")";
-
-    this.image.setAttribute("src",  url);
-
+    const listeners = new AbortController();
+    this.loadListeners = listeners;
+    const options = {signal: listeners.signal, once: true};
     this.image.addEventListener("load", () => {
-      this.image.style.backgroundImage = "none";
-      this.image.classList.add("loaded");
+      if (this.isCurrent() && this.image.src === url) {
+        this.image.style.backgroundImage = "none";
+        this.image.classList.add("loaded");
+      }
+      listeners.abort();
+    }, options);
+    this.image.addEventListener("error", () => {
+      listeners.abort();
+    }, options);
 
-    });
+    this.image.classList.remove("loaded");
+    this.image.style.backgroundSize = "cover";
+    this.image.style.backgroundImage = 'url("' + this.origUri.replace(/["\\]/g, "\\$&") + '")';
+    if (this.image.src !== url) this.image.src = url;
   }
 
-  /**
-   * Set the Image Dimensions to the optimal (best width) for the current screen size
-   *
-   * @private
-   */
-  private setOptimalImageDimensions(dimensions: MicxImageUrlDecoderV2Result) {
-
-
-    let aspectRatioMultiplier = dimensions.aspectRatio.split("/").map((v) => parseInt(v));
-    // Devide first by second
-    let aspectRatio = aspectRatioMultiplier[0] / aspectRatioMultiplier[1];
-
-    let w = parseInt(dimensions.widths[0]);
-    for (let wn of dimensions.widths) {
-      let wnI = parseInt(wn);
-      if (wnI < innerWidth) {
-        break;
-      }
-      w = wnI;
-    }
-
+  private setOptimalImageDimensions(dimensions: MicxImageUrlDecoderV2Result): void {
+    const [width, height] = dimensions.aspectRatio.split("/").map(Number);
+    const aspectRatio = width / height;
+    const w = this.bestWidth(window.innerWidth);
     this.image.setAttribute("width", w.toString());
-    this.image.setAttribute("height", (w / aspectRatio).toString());
-
+    this.image.setAttribute("height", Math.round(w / aspectRatio).toString());
     this.image.classList.add("micx-image-loader");
 
-    if (this.image.hasAttribute("alt") === false)
+    if (!this.image.hasAttribute("alt")) {
       this.image.setAttribute("alt", dimensions.filename);
+    }
   }
-
 }
