@@ -1,164 +1,225 @@
-import {Debouncer, LoggingMixin, waitForDomContentLoaded} from "@trunkjs/browser-utils";
+import {LoggingMixin, waitForDomContentLoaded} from "@trunkjs/browser-utils";
 import {MicxImageUrlDecoderV2} from "../../lib/mediastore/MicxImageUrlDecoderV2";
 import {ImageSizeAdjustParser} from "../../lib/mediastore/ImageSizeAdjustParser";
 import {MicxCdnImgElement} from "../../lib/mediastore/MicxCdnImgElement";
 
+const selector = "img, [data-background-src]";
+
+interface ManagedImage {
+  loader: MicxCdnImgElement;
+  active: boolean;
+}
 
 export class MicxCdnImageLoader extends LoggingMixin(HTMLElement) {
   static get observedAttributes() {
     return ["default-size-adjust"];
   }
 
-  private _observer?: MutationObserver;
-  private _sources = new WeakMap<HTMLImageElement, string>();
-  private readonly _debounceResize = new Debouncer(500, 1000);
+  private observer?: MutationObserver;
+  private resizeObserver?: ResizeObserver;
+  private intersectionObserver?: IntersectionObserver;
+  private readonly images = new Map<HTMLElement, ManagedImage>();
+  private readonly pending = new Set<HTMLElement>();
+  private frame?: number;
+  private defaultAdjustment = 1;
 
-  private _imageDefaultSizeAdjustment = 1;
-
-  private _windowWidth = window.innerWidth;
-
-  private onResize = async ()=> {
-    await this._debounceResize.wait();
-    if (!this.isConnected || this._windowWidth === window.innerWidth) {
-      return;
-    }
-    this._windowWidth = window.innerWidth;
+  private onResize = () => {
     this.updateDefaultSizeAdjustment();
-    this.log("Resize event detected, reprocessing images");
-    this.querySelectorAll("img").forEach(img => this.processImage(img, true));
-  }
-
+    this.images.forEach((_, element) => this.schedule(element));
+  };
 
   async connectedCallback() {
-    this.debug("MicxCdnImageLoader connected to DOM");
     await waitForDomContentLoaded();
-    if (!this.isConnected) return;
-    this._windowWidth = window.innerWidth;
-    this.updateDefaultSizeAdjustment();
-
-    // Start observing when connected
-    this.startObserving();
-
-    window.addEventListener("resize", this.onResize);
+    if (this.isConnected) this.startObserving();
   }
 
   disconnectedCallback() {
     this.stopObserving();
-    window.removeEventListener("resize", this.onResize);
   }
 
-  /**
-   * Observe added images and source changes in the light DOM.
-   * Batch each mutation delivery and ignore the loader's own source writes.
-   */
   public startObserving(): void {
-    if (this._observer) return;
+    if (this.observer) return;
 
-    this._observer = new MutationObserver(records => {
-      const added = new Set<HTMLImageElement>();
-      const changed = new Map<HTMLImageElement, boolean>();
-
-      for (const record of records) {
-        if (record.type === "attributes") {
-          if (record.target instanceof HTMLImageElement) {
-            // Explicitly reassigning data-src requests a fresh size calculation.
-            const refresh = record.attributeName === "data-src" &&
-              record.oldValue === record.target.getAttribute("data-src");
-            changed.set(record.target, refresh || changed.get(record.target) === true);
-          }
-          continue;
+    this.updateDefaultSizeAdjustment();
+    if (typeof ResizeObserver !== "undefined") {
+      this.resizeObserver = new ResizeObserver(entries => {
+        for (const entry of entries) this.schedule(entry.target as HTMLElement);
+      });
+    }
+    if (typeof IntersectionObserver !== "undefined") {
+      this.intersectionObserver = new IntersectionObserver(entries => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) this.activate(entry.target as HTMLElement);
         }
+      }, {rootMargin: "200px"});
+    }
 
-        for (const node of record.addedNodes) {
-          if (!(node instanceof Element)) continue;
-          if (node instanceof HTMLImageElement) {
-            added.add(node);
-          } else {
-            node.querySelectorAll("img").forEach(img => added.add(img));
-          }
-        }
-      }
-
-      for (const img of added) {
-        if (this.contains(img)) this.processImage(img, true);
-      }
-      for (const [img, refresh] of changed) {
-        if (!added.has(img) && this.contains(img)) this.processImage(img, refresh);
-      }
-    });
-
-    this._observer.observe(this, {
+    this.observer = new MutationObserver(records => this.processMutations(records));
+    this.observer.observe(this, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeOldValue: true,
-      attributeFilter: ["data-src", "src"],
+      attributeFilter: ["data-src", "src", "srcset", "data-background-src",
+        "data-size-adjust", "loading", "data-background-loading", "class", "style",
+        "width", "height"],
     });
-
-    this.querySelectorAll("img").forEach(img => this.processImage(img, true));
+    this.scan(this);
+    window.addEventListener("resize", this.onResize);
   }
 
   public stopObserving(): void {
-    this._observer?.disconnect();
-    this._observer = undefined;
+    this.observer?.disconnect();
+    this.observer = undefined;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = undefined;
+    this.intersectionObserver?.disconnect();
+    this.intersectionObserver = undefined;
+    window.removeEventListener("resize", this.onResize);
+    if (this.frame !== undefined) cancelAnimationFrame(this.frame);
+    this.frame = undefined;
+    this.pending.clear();
+    this.images.forEach(entry => entry.loader.dispose());
+    this.images.clear();
   }
 
+  attributeChangedCallback(name: string): void {
+    if (name === "default-size-adjust") this.onResize();
+  }
 
   private updateDefaultSizeAdjustment(): void {
-    let attrSizeAdjust = this.getAttribute("default-size-adjust");
-    if (! attrSizeAdjust) {
-      this._imageDefaultSizeAdjustment = 1; // default
-      return;
-    }
-
     try {
-      this._imageDefaultSizeAdjustment = (new ImageSizeAdjustParser(attrSizeAdjust)).getSizeAdjustment();
-    } catch (e) {
-      this.error("Failed to parse default-size-adjust=", attrSizeAdjust , e);
-      this._imageDefaultSizeAdjustment = 1; // Fallback to default size adjustment
-    }
-
-  }
-
-
-  attributeChangedCallback(name : string, oldValue: any, newVal: any): void {
-    this.debug("Properties changed:", name);
-    if (name === "default-size-adjust") {
-      this.updateDefaultSizeAdjustment();
-    }
-  }
-
-
-  private processImage(image: HTMLImageElement, force = false): void {
-    const source = image.getAttribute("data-src") || image.src || "";
-    const previous = this._sources.get(image);
-
-    if (!MicxImageUrlDecoderV2.isCdnImage(source)) {
-      this._sources.delete(image);
-      MicxCdnImgElement.cancel(image);
-      return;
-    }
-    if (!force && previous === source) return;
-
-    try {
-      const originalUrl = new URL(source, image.baseURI).href;
-      if (!image.hasAttribute("loading")) {
-        image.setAttribute("loading", "lazy");
-      }
-      if (image.getAttribute("data-src") !== source) {
-        image.setAttribute("data-src", source);
-      }
-      if (previous !== source) {
-        MicxCdnImgElement.cancel(image);
-        if (image.src !== originalUrl) image.src = originalUrl;
-      }
-
-      this._sources.set(image, source);
-      new MicxCdnImgElement(image, this._imageDefaultSizeAdjustment, this.getLogger());
+      this.defaultAdjustment = new ImageSizeAdjustParser(
+        this.getAttribute("default-size-adjust")).getSizeAdjustment();
     } catch (error) {
-      MicxCdnImgElement.cancel(image);
-      this.error("Failed to process CDN image:", source, image, error);
+      this.error("Invalid default-size-adjust", this.getAttribute("default-size-adjust"), error);
+      this.defaultAdjustment = 1;
     }
+  }
+
+  private owns(element: HTMLElement): boolean {
+    return this.contains(element) && element.closest("micx-cdn-image-loader") === this;
+  }
+
+  private scan(node: Element): void {
+    if (node instanceof HTMLElement && node !== this && node.matches(selector)) {
+      this.process(node);
+    }
+    node.querySelectorAll<HTMLElement>(selector).forEach(element => this.process(element));
+  }
+
+  private processMutations(records: MutationRecord[]): void {
+    const changed = new Set<HTMLElement>();
+    const added = new Set<Element>();
+    let removed = false;
+
+    for (const record of records) {
+      if (record.type === "childList") {
+        removed ||= record.removedNodes.length > 0;
+        record.addedNodes.forEach(node => {
+          if (node instanceof Element) added.add(node);
+        });
+      } else if (record.target instanceof HTMLElement) {
+        const element = record.target;
+        if (record.attributeName === "class" || record.attributeName === "style") {
+          // A class on an ancestor can change fit without changing the box size.
+          this.schedule(element);
+          if (element.childElementCount) {
+            this.images.forEach((_, target) => {
+              if (target !== element && element.contains(target)) this.schedule(target);
+            });
+          }
+        } else {
+          changed.add(element);
+          if (record.attributeName === "data-src" ||
+              record.attributeName === "data-background-src") {
+            this.images.get(element)?.loader.retry();
+          }
+        }
+      }
+    }
+
+    if (removed) {
+      this.images.forEach((_, element) => {
+        if (!this.owns(element)) this.remove(element);
+      });
+    }
+    added.forEach(node => this.scan(node));
+    changed.forEach(element => this.process(element));
+  }
+
+  private process(element: HTMLElement): void {
+    if (!this.owns(element) || element === this) return;
+    const image = element instanceof HTMLImageElement ? element : undefined;
+    const source = image ? image.getAttribute("data-src") || image.src :
+      element.getAttribute("data-background-src") || "";
+    const previous = this.images.get(element);
+
+    // Native responsive sources own their own resolution selection.
+    if (!MicxImageUrlDecoderV2.isCdnImage(source) ||
+        (image && (image.hasAttribute("srcset") || image.closest("picture")))) {
+      if (previous) this.remove(element);
+      return;
+    }
+
+    if (previous?.loader.source === source) {
+      if (previous.loader.eager) this.activate(element);
+      this.schedule(element);
+      return;
+    }
+
+    if (previous) this.remove(element);
+
+    try {
+      if (image) {
+        if (!image.hasAttribute("loading")) image.loading = "lazy";
+        if (!image.hasAttribute("data-src") || image.getAttribute("data-src") === "") {
+          image.setAttribute("data-src", source);
+        }
+      }
+
+      const loader = new MicxCdnImgElement(element, source, this.getLogger(),
+        () => this.schedule(element));
+      this.images.set(element, {loader, active: false});
+      this.resizeObserver?.observe(element);
+      if (loader.eager || previous?.active || !this.intersectionObserver) {
+        this.activate(element);
+      } else {
+        this.intersectionObserver.observe(element);
+      }
+    } catch (error) {
+      this.error("Failed to initialize CDN image", element, error);
+    }
+  }
+
+  private activate(element: HTMLElement): void {
+    const entry = this.images.get(element);
+    if (!entry || entry.active) return;
+    entry.active = true;
+    this.intersectionObserver?.unobserve(element);
+    this.schedule(element);
+  }
+
+  private remove(element: HTMLElement): void {
+    this.resizeObserver?.unobserve(element);
+    this.intersectionObserver?.unobserve(element);
+    this.pending.delete(element);
+    this.images.get(element)?.loader.dispose();
+    this.images.delete(element);
+  }
+
+  private schedule(element: HTMLElement): void {
+    if (!this.images.get(element)?.active) return;
+    this.pending.add(element);
+    if (this.frame !== undefined) return;
+
+    this.frame = requestAnimationFrame(() => {
+      this.frame = undefined;
+      const targets = Array.from(this.pending);
+      this.pending.clear();
+      for (const target of targets) {
+        if (this.owns(target)) this.images.get(target)?.loader.reload(this.defaultAdjustment);
+      }
+    });
   }
 }
 
